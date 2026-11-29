@@ -1,0 +1,103 @@
+# fastpf
+
+> Python library for fast steady-state AC power flow (load flow) on distribution grids, built for solving one grid for thousands to millions of load scenarios in a single call. Depends on numpy, scipy and numba. Install with `pip install fastpf`, import as `import fastpf`. License: GPL-3.0-or-later.
+
+## Scope
+
+Models: nodes, lines with series R and X, one or more slack (fixed-voltage) nodes, constant-power loads and feed-in at all other nodes, radial or meshed topology, single-phase equivalent.
+
+Does not model: transformers, tap changers, shunts, line capacitance, PV (voltage-controlled) buses, unbalanced three-phase, voltage-dependent loads, optimal power flow, short circuit, dynamics. Uses dense matrices, so it suits grids up to a few thousand nodes.
+
+## Minimal example
+
+```python
+import numpy as np
+import fastpf
+
+grid = {
+    "nodes": [
+        {"id": 0, "is_slack": True, "slack_voltage": 400.0, "slack_angle": 0.0},
+        {"id": 1, "is_slack": False},
+        {"id": 2, "is_slack": False},
+    ],
+    "lines": [
+        {"id": 0, "from": 0, "to": 1, "R": 0.0103, "X": 0.004},
+        {"id": 1, "from": 1, "to": 2, "R": 0.0103, "X": 0.004},
+    ],
+}
+
+# 2 scenarios x 3 nodes, VA. Positive real = consumption, negative = feed-in.
+S = np.array([
+    [0, 3000 + 500j, 5000 + 1000j],
+    [0, 3000 + 500j, -8000],
+])
+
+result = fastpf.zbusjacobi(grid, S)
+assert result.all_converged
+voltage_V = np.abs(result.U)   # shape (2, 3)
+```
+
+## Grid dict
+
+- `grid["nodes"]`: list of dicts. `id` must be exactly the integers 0..n-1. `is_slack: True` marks a fixed-voltage node and then requires `slack_voltage` (V, magnitude); `slack_angle` (degrees) is optional, default 0. At least one slack is required.
+- `grid["lines"]`: list of dicts with `from` and `to` (node ids), `R` and `X` (series resistance and reactance in ohm). `id` is optional.
+- Every node must be connected to a slack node through lines. Lines must not have R = X = 0.
+- Extra keys are ignored. The dict is JSON-compatible.
+- Optional node keys `P` (W) and `Q` (var) are only used by `fastpf.process_grid(grid)` when no `S` is passed.
+
+## Load array S
+
+- numpy array, shape `(number_of_scenarios, number_of_nodes)`, complex, in VA: `S[k, i] = P + 1j*Q` of node id `i` in scenario `k`.
+- Positive P = consumption, negative P = feed-in.
+- Slack columns are ignored. A 1-D array is one scenario. `S` is never modified.
+- Balanced three-phase grid: use line-to-line voltage (400 V) with three-phase power, or phase voltage (230 V) with per-phase power.
+
+## Solvers
+
+All have the signature `solver(grid, S, eps_s_VA=1.0, max_iters=..., num_workers=1)` and return a `PowerFlowResult`.
+
+- `fastpf.zbusjacobi(grid, S, eps_s_VA=1.0, max_iters=100, num_workers=1)`: recommended default, fastest.
+- `fastpf.ybusnewton(grid, S, eps_s_VA=1.0, max_iters=100, num_workers=1)`: Newton-Raphson, most robust near voltage collapse.
+- `fastpf.ybusgaussseidel(grid, S, eps_s_VA=1.0, max_iters=10000, acc_factor=1.6, num_workers=1)`: reference method, slow.
+- `fastpf.ybusjacobi(grid, S, eps_s_VA=1.0, max_iters=20000, num_workers=1)`: reference method, slowest.
+- `fastpf.METHODS`: dict name -> solver function.
+- `fastpf.compare_methods(grid, S, methods=None, **solver_args)`: dict name -> `PowerFlowResult`.
+
+Parameters: `eps_s_VA` is the largest allowed power mismatch at any node in VA. `num_workers` is the number of threads; useful from a few thousand scenarios.
+
+## PowerFlowResult
+
+- `U`: complex128, shape `(number_of_scenarios, number_of_nodes)`, node voltages in V; column `i` is node id `i`. Rows of non-converged scenarios are NaN.
+- `all_converged`: bool.
+- `converged`: bool array per scenario.
+- `iters`: int64 array per scenario.
+- `runtime_s`: float.
+- `method`: str.
+- Unpacks as `U, all_converged, iters, runtime_s = result`.
+
+Non-convergence normally means the scenario has no solution (load beyond the grid's capacity).
+
+## Helpers
+
+- `fastpf.validate_grid(grid, S=None, raise_on_error=False)`: list of error strings, empty if valid.
+- `fastpf.GridValidationError`: subclass of `ValueError` raised by solvers; `.errors` is the list of messages.
+- `fastpf.line_currents(grid, U)`: complex A, shape `(scenarios, lines)`, column order of `grid["lines"]`, positive from `from` to `to`. Divide by sqrt(3) if the grid uses line-to-line voltages with three-phase powers.
+- `fastpf.slack_powers(grid, U)`: complex VA fed into the grid per slack, shape `(scenarios, slacks)`, ordered by slack node id. Total losses in W: `slack_powers(grid, U).real.sum(axis=1) - S.real.sum(axis=1)`.
+- `fastpf.process_grid(grid, S=None, main_slack_id=None)`: dict with `Y`, `Yred`, `Y_ident`, `u0`, `S`, `node_order`, `numslacks`, `main_slack_voltage`, `additional_slack_voltages`, in internal node order (slacks first). Sign convention: `U * conj(Y @ U)` is the consumed power.
+- `fastpf.testgrids.feeder(number_of_nodes, number_of_slacks=1)`, `fastpf.testgrids.radial(number_of_nodes, seed=0)`, `fastpf.testgrids.meshed(number_of_nodes, number_of_extra_lines=None, seed=0)`: synthetic 400 V grids. Optional `slack_voltage_V`, `line_resistance_ohm`, `line_reactance_ohm`.
+- `fastpf.testloads.fixed(grid, load_W, number_of_scenarios=1)`, `fastpf.testloads.random_uniform(grid, max_load_W, number_of_scenarios=1, seed=None)`.
+- `fastpf.plot_grid(grid, filename=None, S=None, ax=None, layout="force", node_labels=False)`: needs `pip install "fastpf[plot]"`.
+- `fastpf.set_loglevel("INFO")`: fastpf prints nothing by default.
+
+## Things to know
+
+- The first call of each solver in a fresh environment compiles it with numba (a few seconds). Later calls and later processes use the on-disk cache.
+- Runtime is dominated by `number_of_scenarios * number_of_nodes**2`; pass all scenarios in one call instead of looping in Python.
+- Scenarios are warm-started from the previous row of `S`, so keep time series in chronological order.
+
+## Links
+
+- [Source code](https://github.com/ckattmann/fastpf)
+- [README](https://github.com/ckattmann/fastpf/blob/main/README.md)
+- [Examples](https://github.com/ckattmann/fastpf/tree/main/examples)
+- [Citation metadata](https://github.com/ckattmann/fastpf/blob/main/CITATION.cff)
