@@ -1,142 +1,78 @@
-import copy
-import matplotlib.pyplot as plt
-import networkx as nx
-
-from ..log import logger
+import numpy as np
 
 
-def plot_grid(
-    grid,
-    filename="",
-    S=None,
-    I=None,
-    ax=None,
-    shape=None,
-    node_labels=False,
-    lines_removed=[],
-    verbose=False,
-    **additional_args,
-):
+def plot_grid(grid, filename=None, S=None, ax=None, layout="force", node_labels=False):
+    """Draw a grid dict as a graph with matplotlib and networkx.
 
-    grid = copy.deepcopy(grid)
-    nodes = grid["nodes"]
-    node_ids = [g["id"] for g in nodes]
-    if verbose:
-        print(f"Plotting {len(node_ids)} Nodes...")
+    Slack nodes are green, nodes with load in `S` orange, all others gray.
+    Node positions are taken from the node keys "x" and "y" if every node
+    has them, otherwise from `layout` ("force" or "spring").
 
-    g = nx.OrderedGraph()
-    g.add_nodes_from(node_ids)
-    edge_color = []
-    edgelist = []
-    for line in sorted(grid["lines"], key=lambda line: line["id"]):
-        g.add_edge(line["from"], line["to"])
-        # Set Line Colors:
-        edgelist.append(
-            (line["from"], line["to"])
-        )  # Explicit edgelist is required so that edge_color works properly
-        if I is not None:
-            Imax = np.max(np.abs(I))
-            cmap = matplotlib.cm.get_cmap("OrRd")
-            edge_color.append(cmap(np.max(np.abs(I[:, line["id"]])) / Imax))
-            if line["id"] in lines_removed:
-                edge_color[-1] = "blue"
-        else:
-            edge_color = "gray"
+    With `filename` the figure is saved there instead of shown, which also
+    works without a display. Pass `ax` to draw into an existing axes.
+    Returns the matplotlib axes.
+    """
+    try:
+        import matplotlib.pyplot as plt
+        import networkx as nx
+    except ImportError as error:
+        raise ImportError(
+            "plot_grid needs matplotlib and networkx: pip install fastpf[plot]"
+        ) from error
 
-    # Set 'noload' for Node Colors and sizes:
-    # =======================================
-    if S is not None:
-        for node in nodes:
-            if np.sum(np.abs(S[:, node["id"]])) != 0:
-                node["noload"] = False
-            else:
-                node["noload"] = True
-    else:  # If S is not provided, noload=False for every node:
-        for i, n in enumerate(nodes):
-            nodes[i]["noload"] = False
+    nodes = sorted(grid["nodes"], key=lambda node: node["id"])
 
-    # Set Node Positions:
-    # ===================
-    if shape == "spring":
-        positions = nx.spring_layout(g)
-    elif shape == "force":
-        starting_positions = None
-        # if 'x' in nodes[0] and 'y' in nodes[0]:
-        #     starting_positions = {n['id']:(n['x'], n['y']) for n in nodes}
-        positions = nx.kamada_kawai_layout(g, pos=starting_positions)
-    elif shape is None:
-        if "x" in nodes[0] and "y" in nodes[0]:
-            positions = {n["id"]: (n["x"], n["y"]) for n in nodes}
-        elif "xy" in nodes[0]:
-            positions = {n["id"]: (n["xy"][0], n["xy"][1]) for n in nodes}
-        else:
-            positions = nx.kamada_kawai_layout(g)
+    graph = nx.Graph()
+    graph.add_nodes_from(node["id"] for node in nodes)
+    graph.add_edges_from((line["from"], line["to"]) for line in grid["lines"])
 
-    # Set Slacks to green, loads to orange, rest to gray:
-    # Filter nodes with PV and color blue:
-    for i, node in enumerate(nodes):
-        if "elements" in node:
-            connected_element_types = [el["type"] for el in node["elements"]]
-        else:
-            connected_element_types = []
-        if "PV" in connected_element_types:
-            nodes[i]["has_pv"] = True
-        else:
-            nodes[i]["has_pv"] = False
-
-    if "color" in nodes[0]:
-        node_color = [n["color"] for n in nodes]
+    if all("x" in node and "y" in node for node in nodes):
+        positions = {node["id"]: (node["x"], node["y"]) for node in nodes}
+    elif layout == "spring":
+        positions = nx.spring_layout(graph, seed=0)
+    elif layout == "force":
+        positions = nx.kamada_kawai_layout(graph)
     else:
-        node_color = [
-            "orangered" if not n["noload"] else "dimgray" for n in grid["nodes"]
-        ]
-        node_color = [
-            "blue" if n["has_pv"] else nc for n, nc in zip(grid["nodes"], node_color)
-        ]
-        node_color = [
-            "green" if n["is_slack"] else nc for n, nc in zip(grid["nodes"], node_color)
-        ]
+        raise ValueError(f'layout must be "force" or "spring", not {layout!r}')
 
-    if "size" in nodes[0]:
-        node_size = [n["size"] for n in nodes]
+    if S is None:
+        has_load = np.ones(len(nodes), dtype=bool)
     else:
-        node_size = [18 if not n["noload"] else 3 for n in grid["nodes"]]
-        node_size = [
-            18 if n["is_slack"] else ns for n, ns in zip(grid["nodes"], node_size)
-        ]
+        has_load = np.any(np.atleast_2d(S) != 0, axis=0)
 
-    if ax == None:
+    node_color = []
+    node_size = []
+    for node in nodes:
+        if node.get("is_slack"):
+            node_color.append("green")
+            node_size.append(40)
+        elif has_load[node["id"]]:
+            node_color.append("orangered")
+            node_size.append(18)
+        else:
+            node_color.append("dimgray")
+            node_size.append(4)
+
+    fig = None
+    if ax is None:
         fig, ax = plt.subplots()
-        # plt.setsize(fig, 1)
-        ax.axis("off")
-        plt.margins(0.01)
-        ax.margins(0.02)
-        showplot = True
-    else:
-        fig = None
-        ax.axis("off")
-        showplot = False
+    ax.axis("off")
 
     nx.draw_networkx(
-        g,
+        graph,
         ax=ax,
         pos=positions,
+        nodelist=[node["id"] for node in nodes],
         node_color=node_color,
         node_size=node_size,
-        edgelist=edgelist,
-        edge_color=edge_color,
+        edge_color="gray",
         width=1.5,
         with_labels=node_labels,
-        **additional_args,
     )
 
-    plt.tight_layout()
-
     if filename:
-        if not fig:
-            print("Cant save plot in external axes")
-        else:
-            save(fig, f"{filename}.eps")
-
-    if showplot:
+        ax.figure.savefig(filename, dpi=200, bbox_inches="tight")
+    elif fig is not None:
         plt.show()
+
+    return ax
