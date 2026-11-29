@@ -262,6 +262,9 @@ def line_currents(grid, U):
     `U` has shape (number_of_scenarios, number_of_nodes). The result has
     shape (number_of_scenarios, number_of_lines), with columns in the order
     of `grid["lines"]`. Positive direction is from "from" to "to".
+
+    If the grid is modelled with line-to-line voltages and three-phase
+    powers, divide the result by sqrt(3) to get conductor currents.
     """
     U = np.atleast_2d(U)
     from_ids = [line["from"] for line in grid["lines"]]
