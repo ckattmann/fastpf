@@ -1,47 +1,63 @@
+"""Fast power flow for many load scenarios on small to medium grids.
+
+Solves the steady-state AC power flow of a single-phase equivalent network
+for thousands to millions of load scenarios at once, with numba-compiled
+kernels.
+
+```python
+import fastpf
+
+grid = fastpf.testgrids.feeder(10)
+S = fastpf.testloads.random_uniform(grid, max_load_W=5000, number_of_scenarios=1000)
+result = fastpf.zbusjacobi(grid, S)
+result.U  # complex voltages in V, shape (1000, 10)
+```
+
+See `fastpf.process_grid` for the grid format and `fastpf.zbusjacobi` for
+the solver parameters and the result.
 """
-Performance-first Power Flow implemented in Python with AOT Compilation
 
-.. include:: ../docs/introduction.md
-"""
+__version__ = "0.1.0"
 
-__version__ = "0.0.8"
-
+from . import testgrids
+from . import testloads
 from .log import logger
 from .log import set_loglevel
-
-set_loglevel("INFO")
-
-from . import powerflow_methods
-
-# First try finding powerflow_methods_cc
-try:
-    from . import powerflow_methods_cc
-# no: Try compiling powerflow_methods_cc
-except ImportError:
-    logger.debug("Attempting to compile powerflow_methods_cc...")
-    try:
-        powerflow_methods.compile()
-        # from . import powerflow_methods_cc
-    except:
-        logger.warning(
-            "Could not compile powerflow_methods, using jit-accelerated methods instead"
-        )
-        # Also no -> Use dynamic @jit in powerflow.py
-
-
-# from .data.parse_matpower_casefile import parse_matpower_casefile
-from .data import testgrids
-from .data import testloads
-
-from .validation import validate_grid
-from .process_grid import process_grid
-
-# from .process_grid import integrate_slacks_for_Yident
-
-from .powerflow import ybusjacobi
+from .powerflow import METHODS
+from .powerflow import PowerFlowResult
+from .powerflow import compare_methods
+from .powerflow import line_currents
+from .powerflow import slack_powers
 from .powerflow import ybusgaussseidel
+from .powerflow import ybusjacobi
 from .powerflow import ybusnewton
 from .powerflow import zbusjacobi
-from .powerflow import compare_methods
+from .process_grid import process_grid
+from .validation import GridValidationError
+from .validation import validate_grid
 
-from .plotting.plot_grid import plot_grid
+__all__ = [
+    "METHODS",
+    "GridValidationError",
+    "PowerFlowResult",
+    "compare_methods",
+    "line_currents",
+    "plot_grid",
+    "process_grid",
+    "set_loglevel",
+    "slack_powers",
+    "testgrids",
+    "testloads",
+    "validate_grid",
+    "ybusgaussseidel",
+    "ybusjacobi",
+    "ybusnewton",
+    "zbusjacobi",
+]
+
+
+def plot_grid(*args, **kwargs):
+    """Plot a grid dict. Needs `pip install fastpf[plot]`. See `fastpf.plotting.plot_grid`."""
+    from .plotting import plot_grid as _plot_grid
+
+    return _plot_grid(*args, **kwargs)

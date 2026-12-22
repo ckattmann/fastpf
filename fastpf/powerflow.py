@@ -1,374 +1,295 @@
 import time
-import numpy as np
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 
-# threadpoolctl allows control over the number of threads used by numpy,
-# regardless of the underlying blas:
+import numpy as np
 from threadpoolctl import threadpool_limits
 
-# pathos allows multiprocessing with numpy arrays as parameters:
-from pathos.multiprocessing import ProcessingPool
+from . import powerflow_methods as pf
+from .log import logger, seconds_to_string
+from .process_grid import prepare_S, process_grid
 
-# Try to import compiled powerflow methods,
-# if not found (compilation in __init__ failed), import non-compiled version
-try:
-    from . import powerflow_methods_cc as pf_cc
-except ImportError:
-    from . import powerflow_methods as pf_cc
+_COMMON_DOC = """
 
-from .process_grid import process_grid
-from .process_grid import integrate_slacks_for_Yident
-from .log import logger
-from .log import seconds_to_string
-from .log import set_loglevel
-
-# This line replaces the compiled PF version with the Python versions, for development:
-# from . import powerflow_methods as pf_cc
-
-
-def _log_result(name, runtime_s, mean_iters, min_U, all_converged=True):
-    runtime_string = seconds_to_string(runtime_s)
-    if all_converged:
-        logger.success(
-            f"{name:20s} | {runtime_string:>10} | {mean_iters:6.0f} | {min_U:.3f} V"
-        )
-    else:
-        logger.warning(
-            f"{name:20s} | {runtime_string:>10} | {mean_iters:6.0f} | {min_U:.3f} V - contains nonconverged results"
-        )
-
-
-def _parallelize(func, S, num_processes=1):
-    # Shortcut for the case num_processes=1
-    if num_processes == 1:
-        U, iters = func(S)
-        return U, iters
-
-    if num_processes > 1:
-        # Break up S into chunks:
-        borders = np.linspace(0, S.shape[0], num_processes + 1, dtype=int)
-        S_chunks = [S[borders[i] : borders[i + 1], :] for i in range(num_processes)]
-
-        # Then process in parallel:
-        with threadpool_limits(limits=1, user_api="blas"):
-            with ProcessingPool(num_processes) as pool:
-                all_results = pool.map(func, S_chunks)
-
-        # And re-combine the results:
-        U, iters = (result_set for result_set in zip(*all_results))
-        U = np.vstack(U)
-        iters = np.hstack(iters)
-
-        return U, iters
-
-    else:
-        raise ValueError("num_processes must be > 1")
-
-
-def ybusjacobi(grid, S, eps_s=1, max_iters=20000, num_processes=1):
-    """Execute a power flow using the YBus Jacobi method.
-
-    YBUS Jacobi has fast startup, is very memory-efficient and has very fast individual iterations, but potentially requires many iterations (>10000) to find a solution.
-
-    ### Parameters:
+    ### Parameters
 
     `grid`: *dict*, **required**
-    > The grid dict (see ´fastpf.process_grid´) for which the power flow is executed
+    > The grid dict, see `fastpf.process_grid` for the format.
 
-    `S`: *numpy array, complex 128*, **required**
-    > The loads for which the power flow is executed, structured in a numpy array with *number_of_scenarios* rows (axis 0), and *number_of_nodes* columns (axis 1)
+    `S`: *numpy array*, **required**
+    > Loads in VA, shape (number_of_scenarios, number_of_nodes). Column `i`
+    > belongs to node id `i`. Positive real part = consumed active power,
+    > negative = feed-in. A 1-D array is treated as a single scenario. Values
+    > in slack columns are ignored. `S` is never modified.
 
-    `eps_s`: *int* or *float*, *Default: 1.0*
-    > The accurracy at which an iterated result is accepted as final, in *VA*
+    `eps_s_VA`: *float*, *Default: 1.0*
+    > Convergence threshold: largest allowed power mismatch at any node in VA.
 
-    `max_iters`: *int*, *Default: 20000*
-    > The number of iterations after which the iterations are interrupted. The intermediate, non-converged result is still stored in U, and the number of iterations stored in `iters` is max_iters + 1, so non-converged results can be checked with any(iters > max_iters)
+    `max_iters`: *int*
+    > Iteration limit per scenario.
 
-    `num_processes`: *int*, *Default: 1*
-    > Number of processes used for the computation. If >1, then `S` is chunked and recombined after the computation.
+    `num_workers`: *int*, *Default: 1*
+    > Number of threads. If >1, the scenarios are split into equal chunks
+    > that are solved in parallel. Worth it from a few thousand scenarios.
 
-    ### Returns:
-    `U`: *numpy array, complex128*
-    > Resulting voltages
+    ### Returns
 
-    `all_converged`: *Bool*
-    > Is `False` if there are any non-converged results in U
+    A `fastpf.PowerFlowResult` with the fields
 
-    `iters`: *numpy array, int64*
-    > Array with the iteration counts voltages
+    - `U`: complex128 array, shape (number_of_scenarios, number_of_nodes),
+      node voltages in V. Rows of non-converged scenarios are NaN.
+    - `all_converged`: bool
+    - `iters`: int64 array, iterations per scenario
+    - `runtime_s`: float, wall time in seconds including grid processing
+    - `converged`: bool array, one entry per scenario
 
-    `runtime_s`: *float*
-    > Total runtime of the method in seconds
+    It also unpacks like the tuple `(U, all_converged, iters, runtime_s)`.
+
+    Raises `fastpf.GridValidationError` if `grid` or `S` is inconsistent.
     """
 
-    starttime = time.perf_counter()
 
-    # Process grid and get relevant vars:
-    grid_parameters = process_grid(grid, S)
-    Y = grid_parameters["Y_ident"]
-    U0 = grid_parameters["u0"]
-    deleted_nodes = grid_parameters["node_ids_to_delete"]
+def _with_common_doc(func):
+    func.__doc__ = func.__doc__.rstrip() + _COMMON_DOC
+    return func
 
-    # Modify S to support slacks and deleted nodes:
-    S = integrate_slacks_for_Yident(S, grid)
-    S = np.delete(S, deleted_nodes, axis=1)
 
-    # Perform the actual power flow in the compiled function:
-    func = lambda S: pf_cc.ybusjacobi(Y, U0, S, eps_s, max_iters)
-    U, iters = _parallelize(func, S, num_processes)
+@dataclass(frozen=True)
+class PowerFlowResult:
+    """Result of a power flow computation.
 
-    # Check if all scenarios have converged:
-    all_converged = all(iters <= max_iters)
+    Unpacks like the tuple `(U, all_converged, iters, runtime_s)`.
+    """
 
+    U: np.ndarray
+    all_converged: bool
+    iters: np.ndarray
+    runtime_s: float
+    converged: np.ndarray
+    method: str
+
+    def __iter__(self):
+        return iter((self.U, self.all_converged, self.iters, self.runtime_s))
+
+    def __repr__(self):
+        number_of_scenarios, number_of_nodes = self.U.shape
+        return (
+            f"PowerFlowResult(method={self.method!r}, "
+            f"scenarios={number_of_scenarios}, nodes={number_of_nodes}, "
+            f"converged={int(self.converged.sum())}/{number_of_scenarios}, "
+            f"mean_iters={self.iters.mean():.1f}, runtime_s={self.runtime_s:.4f})"
+        )
+
+
+def _parallelize(func, S, num_workers):
+    if not isinstance(num_workers, (int, np.integer)) or num_workers < 1:
+        raise ValueError(f"num_workers must be an integer >= 1, not {num_workers!r}")
+
+    num_workers = min(num_workers, S.shape[0])
+    if num_workers <= 1:
+        return func(S)
+
+    borders = np.linspace(0, S.shape[0], num_workers + 1, dtype=int)
+    S_chunks = [S[borders[i] : borders[i + 1]] for i in range(num_workers)]
+
+    with threadpool_limits(limits=1, user_api="blas"):
+        with ThreadPoolExecutor(num_workers) as pool:
+            results = list(pool.map(func, S_chunks))
+
+    U = np.vstack([result[0] for result in results])
+    iters = np.hstack([result[1] for result in results])
+    return U, iters
+
+
+def _finish(method, grid_parameters, U_internal, iters, max_iters, starttime):
+    converged = iters <= max_iters
+
+    U = np.empty_like(U_internal)
+    U[:, grid_parameters["node_order"]] = U_internal
+    U[~converged, :] = np.nan
+
+    all_converged = bool(converged.all())
     runtime_s = time.perf_counter() - starttime
 
-    _log_result(
-        "Ybus Jacobi", runtime_s, np.mean(iters), np.min(np.abs(U)), all_converged
+    min_voltage_V = np.min(np.abs(U[converged])) if converged.any() else np.nan
+    message = (
+        f"{method:16s} | {seconds_to_string(runtime_s):>10} | "
+        f"{np.mean(iters):6.1f} iters | min |U| = {min_voltage_V:.3f} V"
     )
-
-    return U, all_converged, iters, runtime_s
-
-
-def ybusgaussseidel(
-    grid,
-    S,
-    eps_s=1,
-    max_iters=10000,
-    acc_factor=1.6,
-    num_processes=1,
-):
-
-    starttime = time.perf_counter()
-
-    grid_parameters = process_grid(grid, S)
-    Y = grid_parameters["Y_ident"]
-    U0 = grid_parameters["u0"]
-
-    S = integrate_slacks_for_Yident(S, grid)
-
-    func = lambda S: pf_cc.ybusgaussseidel(Y, U0, S, acc_factor, eps_s, max_iters)
-    U, iters = _parallelize(func, S, num_processes)
-
-    all_converged = all(iters <= max_iters)
-
-    runtime = time.perf_counter() - starttime
-
-    _log_result(
-        "Ybus Gauss Seidel", runtime, np.mean(iters), np.min(np.abs(U)), all_converged
-    )
-
-    return U, all_converged, iters, runtime
-
-
-def _ybusrelaxation(grid, S, eps_s=1, max_iters=100000):
-    starttime = time.perf_counter()
-    grid_parameters = _parse_grid(grid)
-    Y = grid_parameters["Y_ident"]
-    U0 = grid_parameters["u0"]
-    deleted_nodes = grid_parameters["node_ids_to_delete"]
-    S = np.delete(S, deleted_nodes, axis=1)
-    U, iters = pf_cc.ybusrelaxation(Y, U0, S, eps_s, max_iters)
-    runtime = time.perf_counter() - starttime
-    if verbose:
-        _log_result("Ybus Relaxation", runtime, np.mean(iters), np.min(np.abs(U)))
-    return U, iters, runtime
-
-
-def ybusnewton(
-    grid,
-    S,
-    eps_s=1,
-    max_iters=100,
-    num_processes=1,
-    sparse=False,
-):
-    starttime = time.perf_counter()
-
-    grid_parameters = process_grid(
-        grid,
-        S,
-        reorder_slack_nodes=True,
-    )
-    Y = grid_parameters["Y"]
-    Yred = grid_parameters["Yred"]
-    U0 = grid_parameters["u0"]
-    num_slacks = grid_parameters["numslacks"]
-
-    logger.debug(f"Ybus Newton Setup Time: {time.perf_counter() - starttime:8.3f} s")
-    if num_slacks > 1:
-        additional_slack_voltages = grid_parameters["additional_slack_voltages"]
-        m = len(additional_slack_voltages)
-        for i, u_slack in enumerate(additional_slack_voltages, 1):
-            U0[i] = u_slack
-        func = lambda S: pf_cc.ybusnewton_mslacks(Y, S, U0, m, eps_s, max_iters)
+    if all_converged:
+        logger.info(message)
     else:
-        if sparse:
-            slack_index = grid_parameters["slack_index"]
-            deleted_nodes = grid_parameters["node_ids_to_delete"]
-            S = np.delete(S, deleted_nodes, axis=1)
+        logger.warning(
+            f"{message} | {int((~converged).sum())} of {converged.size} scenarios did not converge"
+        )
 
-            func = lambda S: powerflow_methods.ybusnewton_sparse(
-                Y, Yred, U0, S, slack_index, eps_s, max_iters
-            )
-        else:
-            func = lambda S: pf_cc.ybusnewton(Y, S, U0, eps_s, max_iters)
-
-    U, iters = _parallelize(func, S, num_processes)
-
-    if grid_parameters["node_swaps"]:
-        node_swaps = grid_parameters["node_swaps"].copy()
-        while node_swaps:
-            id1, id2 = node_swaps.pop()
-            U[:, [id2, id1]] = U[:, [id1, id2]]
-
-    all_converged = all(iters <= max_iters)
-
-    runtime = time.perf_counter() - starttime
-
-    _log_result(
-        "Ybus Newton", runtime, np.mean(iters), np.min(np.abs(U)), all_converged
-    )
-
-    return U, all_converged, iters, runtime
+    return PowerFlowResult(U, all_converged, iters, runtime_s, converged, method)
 
 
-def zbusjacobi(
-    grid,
-    S,
-    U0=None,
-    eps_s=1,
-    max_iters=100,
-    num_processes=1,
-    sparse=False,
-):
+@_with_common_doc
+def zbusjacobi(grid, S, eps_s_VA=1.0, max_iters=100, num_workers=1):
+    """Solve the power flow with the ZBus Jacobi method (recommended default).
+
+    Inverts the reduced admittance matrix once and then needs only one
+    matrix-vector product per iteration. Converges in a handful of iterations
+    for typical distribution grids and is the fastest method in almost all
+    cases. Setup cost and memory grow with number_of_nodes squared (dense
+    matrices). Supports any number of slack nodes.
+    """
     starttime = time.perf_counter()
 
     grid_parameters = process_grid(grid, S)
     Zred = np.linalg.inv(grid_parameters["Yred"])
-    if U0 is None:
-        U0 = grid_parameters["u0"]
     slack_voltage = grid_parameters["main_slack_voltage"]
-    deleted_nodes = grid_parameters["node_ids_to_delete"]
-    slack_index = grid_parameters["slack_index"]
-    S = grid_parameters["S"]
-    additional_slack_ids = grid_parameters["additional_slack_ids"]
-    S[:, additional_slack_ids] = 0
+    S_red = np.ascontiguousarray(grid_parameters["S"][:, 1:])
 
-    logger.debug(f"Setup Time: {time.perf_counter() - starttime:8.3f} s")
-
-    # if grid_parameters['node_swaps']:
-    #     node_swaps = grid_parameters['node_swaps'].copy()
-    #     print(node_swaps)
-    #     while node_swaps:
-    #         id1, id2 = node_swaps.pop()
-    #         S[:,[id2, id1]] = S[:,[id1, id2]]
-
-    # print(deleted_nodes, slack_index)
-
-    S = np.delete(S, deleted_nodes + [slack_index], axis=1)
-
-    ## 2 Slacks:
-    if grid_parameters["numslacks"] == 2:
-        i_slack = (
-            additional_slack_ids[0] - 1
-        )  # -1 because the slack index 0 is deleted in Zred and S
-        U_slack2 = grid_parameters["additional_slack_voltages"][0]
-        eps_u_slack = 0.001
-        U, iters = pf_cc.zbusjacobi_2slacks(
-            Zred, S, U0, slack_voltage, i_slack, U_slack2, eps_s, eps_u_slack, max_iters
+    if grid_parameters["numslacks"] == 1:
+        func = lambda S_chunk: pf.zbusjacobi(
+            Zred, S_chunk, slack_voltage, float(eps_s_VA), max_iters
         )
-
-    ## n Slacks:
-    elif grid_parameters["numslacks"] > 2:
-        m = len(grid_parameters["additional_slack_voltages"])
+    else:
         U_additional_slacks = grid_parameters["additional_slack_voltages"]
-        eps_u_slack = 0.001
-        par_func = lambda S: pf_cc.zbusjacobi_mslacks(
+        eps_u_slack_V = 0.001
+        func = lambda S_chunk: pf.zbusjacobi_mslacks(
             Zred,
-            S,
-            U0,
+            S_chunk,
             slack_voltage,
-            m,
             U_additional_slacks,
-            eps_s,
-            eps_u_slack,
+            float(eps_s_VA),
+            eps_u_slack_V,
             max_iters,
         )
-        U, iters = _parallelize(par_func, S, num_processes)
-    # 1 slack:
-    else:
-        if sparse:
-            func = lambda S: powerflow_methods.zbusjacobi_sparse(
-                Zred, S, slack_voltage, eps_s, max_iters
-            )
-        else:
-            func = lambda S: pf_cc.zbusjacobi(
-                Zred, S, U0, slack_voltage, eps_s, max_iters
-            )
-        U, iters = _parallelize(func, S, num_processes)
 
-    # If slack nodes have been swapped to the top, swap them back so that the original order is restored:
-    if grid_parameters["node_swaps"]:
-        node_swaps = grid_parameters["node_swaps"].copy()
-        while node_swaps:
-            id1, id2 = node_swaps.pop()
-            U[:, [id2, id1]] = U[:, [id1, id2]]
-
-    all_converged = all(iters <= max_iters)
-
-    runtime = time.perf_counter() - starttime
-
-    _log_result(
-        "Zbus Jacobi", runtime, np.mean(iters), np.min(np.abs(U)), all_converged
-    )
-
-    return U, all_converged, iters, runtime
+    U, iters = _parallelize(func, S_red, num_workers)
+    return _finish("zbusjacobi", grid_parameters, U, iters, max_iters, starttime)
 
 
-def _bfs(grid, S, eps_s=1, max_iters=1000):
+@_with_common_doc
+def ybusnewton(grid, S, eps_s_VA=1.0, max_iters=100, num_workers=1):
+    """Solve the power flow with the YBus Newton-Raphson method.
+
+    Needs very few iterations (typically 2-4) and is the most robust method
+    close to voltage collapse, but every iteration solves a dense linear
+    system of size 2 * number_of_nodes. Supports any number of slack nodes.
+    """
     starttime = time.perf_counter()
-    grid_parameters = _parse_grid(grid)
-    Zline = grid_parameters["Zline"]
-    if Zline is None:
-        name = "& Backward/Forward Sweep"
-        print(f"{name:25s} & - & - \\\\")
-        # print('Error: BFS is impossible because grid is not a feeder')
-        return 0, 0, 0
-    slack_voltage = grid_parameters["u0"][0]
-    U, iters = pf_cc.bfs(Zline, S, slack_voltage, eps_s, max_iters)
-    runtime = time.perf_counter() - starttime
-    if verbose:
-        _log_result(
-            "Backward/Forward Sweep", runtime, np.mean(iters), np.min(np.abs(U))
-        )
-    return U, iters, runtime
 
+    grid_parameters = process_grid(grid, S)
+    Y = grid_parameters["Y"]
+    U0 = grid_parameters["u0"]
+    m = grid_parameters["numslacks"] - 1
 
-def compare_methods(grid, S):
-    from rich.console import Console
-    from rich.table import Table
-
-    console = Console()
-
-    table = Table(show_header=True, header_style="bold green")
-    table.add_column("Method")
-    table.add_column("Iters", justify="right")
-    table.add_column("Runtime", justify="right")
-
-    pf_funcs = (
-        ybusjacobi,
-        ybusgaussseidel,
-        ybusnewton,
-        zbusjacobi,
+    func = lambda S_chunk: pf.ybusnewton(
+        Y, S_chunk, U0, m, float(eps_s_VA), max_iters
     )
+    U, iters = _parallelize(func, grid_parameters["S"], num_workers)
+    return _finish("ybusnewton", grid_parameters, U, iters, max_iters, starttime)
 
-    set_loglevel("ERROR")
 
-    with console.status("Computing power flow...") as status:
-        for func in pf_funcs:
-            U, all_converged, iters, runtime = func(grid, S)
-            console.log(f"{func.__name__} done")
-            table.add_row(
-                func.__name__, str(np.mean(iters)), seconds_to_string(runtime)
-            )
+@_with_common_doc
+def ybusjacobi(grid, S, eps_s_VA=1.0, max_iters=20000, num_workers=1):
+    """Solve the power flow with the YBus Jacobi method.
 
-    console.print(table)
+    No matrix inversion and very cheap iterations, but usually needs
+    thousands of iterations, growing with grid size. Mainly useful as a
+    reference. Supports any number of slack nodes.
+    """
+    starttime = time.perf_counter()
+
+    grid_parameters = process_grid(grid, S)
+    Y = grid_parameters["Y_ident"]
+    U0 = grid_parameters["u0"]
+    numslacks = grid_parameters["numslacks"]
+
+    func = lambda S_chunk: pf.ybusjacobi(
+        Y, U0, S_chunk, numslacks, float(eps_s_VA), max_iters
+    )
+    U, iters = _parallelize(func, grid_parameters["S"], num_workers)
+    return _finish("ybusjacobi", grid_parameters, U, iters, max_iters, starttime)
+
+
+@_with_common_doc
+def ybusgaussseidel(
+    grid, S, eps_s_VA=1.0, max_iters=10000, acc_factor=1.6, num_workers=1
+):
+    """Solve the power flow with the YBus Gauss-Seidel method.
+
+    Like YBus Jacobi, but uses updated voltages immediately and
+    over-relaxes each update by `acc_factor` (1.0 = plain Gauss-Seidel,
+    values up to about 1.9 converge faster on most grids). Needs fewer
+    iterations than YBus Jacobi but each one is slower. Supports any number
+    of slack nodes.
+    """
+    starttime = time.perf_counter()
+
+    grid_parameters = process_grid(grid, S)
+    Y = grid_parameters["Y_ident"]
+    U0 = grid_parameters["u0"]
+    numslacks = grid_parameters["numslacks"]
+
+    func = lambda S_chunk: pf.ybusgaussseidel(
+        Y, U0, S_chunk, numslacks, float(acc_factor), float(eps_s_VA), max_iters
+    )
+    U, iters = _parallelize(func, grid_parameters["S"], num_workers)
+    return _finish("ybusgaussseidel", grid_parameters, U, iters, max_iters, starttime)
+
+
+METHODS = {
+    "zbusjacobi": zbusjacobi,
+    "ybusnewton": ybusnewton,
+    "ybusgaussseidel": ybusgaussseidel,
+    "ybusjacobi": ybusjacobi,
+}
+
+
+def compare_methods(grid, S, methods=None, **solver_args):
+    """Run several methods on the same problem and return their results.
+
+    `methods` is a list of names from `fastpf.METHODS` (default: all four).
+    Returns a dict that maps each method name to its `PowerFlowResult`.
+    Extra keyword arguments are passed to every solver.
+    """
+    names = list(METHODS) if methods is None else list(methods)
+    unknown = [name for name in names if name not in METHODS]
+    if unknown:
+        raise ValueError(f"Unknown methods {unknown}, choose from {list(METHODS)}")
+    return {name: METHODS[name](grid, S, **solver_args) for name in names}
+
+
+def line_currents(grid, U):
+    """Return the complex line currents in A for solved voltages `U`.
+
+    `U` has shape (number_of_scenarios, number_of_nodes). The result has
+    shape (number_of_scenarios, number_of_lines), with columns in the order
+    of `grid["lines"]`. Positive direction is from "from" to "to".
+
+    If the grid is modelled with line-to-line voltages and three-phase
+    powers, divide the result by sqrt(3) to get conductor currents.
+    """
+    U = np.atleast_2d(U)
+    from_ids = [line["from"] for line in grid["lines"]]
+    to_ids = [line["to"] for line in grid["lines"]]
+    line_impedances_ohm = np.array(
+        [line["R"] + 1j * line["X"] for line in grid["lines"]], dtype=np.complex128
+    )
+    return (U[:, from_ids] - U[:, to_ids]) / line_impedances_ohm
+
+
+def slack_powers(grid, U):
+    """Return the complex power in VA fed into the grid at every slack node.
+
+    The result has shape (number_of_scenarios, number_of_slacks), with
+    columns ordered by slack node id. Summed over the slacks, the real part
+    is the total consumption plus the line losses.
+    """
+    U = np.atleast_2d(U)
+    I = line_currents(grid, U)
+    slack_ids = sorted(node["id"] for node in grid["nodes"] if node.get("is_slack"))
+    S_slack = np.zeros((U.shape[0], len(slack_ids)), dtype=np.complex128)
+    for k, slack_id in enumerate(slack_ids):
+        for line_index, line in enumerate(grid["lines"]):
+            if line["from"] == slack_id:
+                S_slack[:, k] += U[:, slack_id] * np.conj(I[:, line_index])
+            if line["to"] == slack_id:
+                S_slack[:, k] -= U[:, slack_id] * np.conj(I[:, line_index])
+    return S_slack

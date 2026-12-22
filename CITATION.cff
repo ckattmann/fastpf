@@ -1,0 +1,20 @@
+cff-version: 1.2.0
+message: "If you use fastpf in your work, please cite it using this metadata."
+type: software
+title: "fastpf: fast power flow for large numbers of load scenarios"
+abstract: "Python library that solves the steady-state AC power flow of distribution grids for thousands to millions of load scenarios, using ZBus Jacobi, YBus Newton-Raphson, YBus Gauss-Seidel and YBus Jacobi kernels compiled with numba."
+authors:
+  - family-names: Kattmann
+    given-names: Christoph
+version: 0.1.0
+license: GPL-3.0-or-later
+repository-code: "https://github.com/ckattmann/fastpf"
+url: "https://github.com/ckattmann/fastpf"
+keywords:
+  - power flow
+  - load flow
+  - distribution grid
+  - time series simulation
+  - ZBus Jacobi
+  - Newton-Raphson
+  - numba
